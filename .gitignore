@@ -178,3 +178,10 @@ package.json
 package-lock.json
 kithann/
 .claude/
+model_cache*
+feedbacks_*
+.claude/
+kithann/
+
+# GA瀏覽人次
+autuan/ga-pv/

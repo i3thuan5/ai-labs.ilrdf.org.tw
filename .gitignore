@@ -176,6 +176,8 @@ cython_debug/
 node_modules/
 package.json
 package-lock.json
+kithann/
+.claude/
 model_cache*
 feedbacks_*
 .claude/

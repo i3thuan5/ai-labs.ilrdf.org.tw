@@ -57,7 +57,7 @@ services:
       - "staticfiles:/staticfiles/"
 
   postgres:
-    image: postgres:18.0-alpine
+    image: postgres:18.7-alpine
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: postgres

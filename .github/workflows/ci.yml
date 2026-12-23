@@ -1,0 +1,183 @@
+---
+name: CI
+
+"on":
+  push:
+    branches:
+      - main
+      - CD
+  pull_request:
+    branches:
+      - main
+      - CD
+
+permissions:
+  contents: read
+
+jobs:
+  tox:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Check YAML format
+            toxenv: yamllint
+          - name: Check Markdown Format
+            toxenv: pymarkdown
+          - name: Check Python Format
+            toxenv: flake8
+          - name: Check Bash format
+            toxenv: shellcheck
+          - name: Test
+            toxenv: test
+          - name: Behave
+            toxenv: behave
+          - name: Check migrations
+            toxenv: checkmigrations
+          - name: Check django deploy settings
+            toxenv: checkdeploy
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          # 和 Dockerfile（python:3.12）同版本
+          python-version: '3.12'
+      - run: pip install tox
+      - run: tox -e ${{ matrix.toxenv }}
+
+  gherkin-lint:
+    name: Check Gherkin format
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm install gherkin-lint
+      - run: npx gherkin-lint
+
+  checknginx:
+    name: Check nginx configuration
+    needs:
+      - tox
+      - gherkin-lint
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install tox
+      # Formosan-AI 的 GPU image 很大，先刪掉 runner 內建但用不到的 SDK，
+      # 避免磁碟不夠。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
+      - run: docker network create nginx-bridge
+      - name: Clone Formosan-AI
+        run: git clone https://github.com/i3thuan5/Formosan-AI.git
+      - name: Start Formosan-AI
+        working-directory: Formosan-AI
+        run: |
+          {
+            echo ASR_VIRTUAL_HOST=localhost
+            echo ASR_KALDI_VIRTUAL_HOST=localhost
+            echo TTS_VIRTUAL_HOST=localhost
+            echo MT_VIRTUAL_HOST=localhost
+          } > .env
+          # runner 沒有 GPU，拿掉 GPU 設定
+          sed '/deploy/,+6d' -i deploy/docker-compose-production.yml
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose-production.yml \
+            up -d --quiet-pull > /dev/null
+      - name: Prepare secrets
+        run: |
+          mkdir secrets
+          cp testdata/random-key.txt secrets/django_secret_key.txt
+          cp testdata/random-key.txt secrets/postgres_passwd.txt
+          cp testdata/sentry-fake-key.txt secrets/sentry_dsn.txt
+          echo "{}" > secrets/ga_credentials.json
+      - run: docker compose pull --quiet > /dev/null
+      - run: docker compose build --quiet > /dev/null
+      - run: sleep 6m
+      - run: tox -e checknginx
+      - name: Formosan-AI logs
+        if: failure()
+        working-directory: Formosan-AI
+        run: docker compose logs
+
+  deploy:
+    name: deploy
+    needs:
+      - checknginx
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_HOST_USER: ${{ secrets.DEPLOY_HOST_USER }}
+      DOCKER_USER: ${{ secrets.DOCKER_USER }}
+      DOCKER_TOKEN_PULL: ${{ secrets.DOCKER_TOKEN_PULL }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      GA_CREDENTIALS: ${{ secrets.GA_CREDENTIALS }}
+      VIRTUAL_HOST: ${{ vars.VIRTUAL_HOST }}
+      LETSENCRYPT_HOST: ${{ vars.LETSENCRYPT_HOST }}
+      WEB_CONCURRENCY: ${{ vars.WEB_CONCURRENCY }}
+      GA_MEASUREMENT_ID: ${{ vars.GA_MEASUREMENT_ID }}
+      GA_PROPERTY_ID: ${{ vars.GA_PROPERTY_ID }}
+      ASR_BATCH_SIZE: ${{ vars.ASR_BATCH_SIZE }}
+      ASR_VIRTUAL_HOST: ${{ vars.ASR_VIRTUAL_HOST }}
+      ASR_KALDI_VIRTUAL_HOST: ${{ vars.ASR_KALDI_VIRTUAL_HOST }}
+      TTS_VIRTUAL_HOST: ${{ vars.TTS_VIRTUAL_HOST }}
+      MT_VIRTUAL_HOST: ${{ vars.MT_VIRTUAL_HOST }}
+    steps:
+      # GitHub 沒設定的 secrets／vars 會變空字串，不會報錯。
+      # 先擋下來，免得用空的網域名部署到正式機。
+      - name: Check required settings
+        run: |
+          : "${DEPLOY_HOST:?}" "${DEPLOY_HOST_USER:?}"
+          : "${DOCKER_USER:?}" "${DOCKER_TOKEN_PULL:?}"
+          : "${SENTRY_DSN:?}" "${GA_CREDENTIALS:?}" "${VIRTUAL_HOST:?}"
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install ansible
+      - name: Set up SSH key
+        env:
+          DEPLOY_HOST_SSH_PUBLICKEY: ${{ secrets.DEPLOY_HOST_SSH_PUBLICKEY }}
+          DEPLOY_HOST_USER_SSH_KEY: ${{ secrets.DEPLOY_HOST_USER_SSH_KEY }}
+        run: |
+          SSH_KEY_PATH="${HOME}/.ssh/id_ed25519_deploy"
+          mkdir -p "${HOME}/.ssh/"
+          echo "${DEPLOY_HOST} ssh-ed25519 ${DEPLOY_HOST_SSH_PUBLICKEY}" \
+            >> "${HOME}/.ssh/known_hosts"
+          echo "${DEPLOY_HOST_USER_SSH_KEY}" | base64 --decode \
+            > "${SSH_KEY_PATH}"
+          chmod 400 "${SSH_KEY_PATH}"
+          echo "SSH_KEY_PATH=${SSH_KEY_PATH}" >> "${GITHUB_ENV}"
+      - name: Run ansible-playbook
+        run: |
+          ansible-playbook -i deploy/inventory deploy/deploy.yaml \
+            --extra-vars "tsuanan_repo=${GITHUB_REPOSITORY#*/}" \
+            --extra-vars "branch=${GITHUB_REF_NAME}" \
+            --extra-vars "DEPLOY_HOST=${DEPLOY_HOST}" \
+            --extra-vars "DEPLOY_HOST_USER=${DEPLOY_HOST_USER}" \
+            --extra-vars "SSH_KEY_PATH=${SSH_KEY_PATH}" \
+            --extra-vars "DOCKER_USER=${DOCKER_USER}" \
+            --extra-vars "DOCKER_TOKEN=${DOCKER_TOKEN_PULL}" \
+            --extra-vars "VIRTUAL_HOST=${VIRTUAL_HOST}" \
+            --extra-vars "LETSENCRYPT_HOST=${LETSENCRYPT_HOST}" \
+            --extra-vars "WEB_CONCURRENCY=${WEB_CONCURRENCY}" \
+            --extra-vars "SENTRY_DSN=${SENTRY_DSN}" \
+            --extra-vars "GA_MEASUREMENT_ID=${GA_MEASUREMENT_ID}" \
+            --extra-vars "GA_PROPERTY_ID=${GA_PROPERTY_ID}" \
+            --extra-vars "GA_CREDENTIALS=${GA_CREDENTIALS}" \
+            --extra-vars "ASR_BATCH_SIZE=${ASR_BATCH_SIZE}" \
+            --extra-vars "ASR_VIRTUAL_HOST=${ASR_VIRTUAL_HOST}" \
+            --extra-vars "ASR_KALDI_VIRTUAL_HOST=${ASR_KALDI_VIRTUAL_HOST}" \
+            --extra-vars "TTS_VIRTUAL_HOST=${TTS_VIRTUAL_HOST}" \
+            --extra-vars "MT_VIRTUAL_HOST=${MT_VIRTUAL_HOST}"

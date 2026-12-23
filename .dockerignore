@@ -39,7 +39,6 @@ Dockerfile
 
 # For Test
 
-.travis.yml
 .yamllint.yml
 .gherkin-lintrc
 features/

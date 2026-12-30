@@ -55,8 +55,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - run: npm install gherkin-lint
-      - run: npx gherkin-lint
+      - run: npm install --ignore-scripts gherkin-lint
+      - run: npx --ignore-scripts gherkin-lint
 
   checknginx:
     name: Check nginx configuration

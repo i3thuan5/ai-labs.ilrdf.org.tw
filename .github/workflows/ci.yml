@@ -1,0 +1,110 @@
+---
+name: CI
+
+"on":
+  push:
+    branches:
+      - main
+      - CD
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  tox:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Check YAML format
+            toxenv: yamllint
+          - name: Check Markdown Format
+            toxenv: pymarkdown
+          - name: Check Python Format
+            toxenv: flake8
+          - name: Check Bash format
+            toxenv: shellcheck
+          - name: Test
+            toxenv: test
+          - name: Behave
+            toxenv: behave
+          - name: Check migrations
+            toxenv: checkmigrations
+          - name: Check django deploy settings
+            toxenv: checkdeploy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          # 和 Dockerfile（python:3.12）同版本
+          python-version: '3.12'
+      - run: pip install tox
+      - run: tox -e ${{ matrix.toxenv }}
+
+  gherkin-lint:
+    name: Check Gherkin format
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+      - run: npm install --ignore-scripts gherkin-lint
+      - run: npx --ignore-scripts gherkin-lint
+
+  checknginx:
+    name: Check nginx configuration
+    needs:
+      - tox
+      - gherkin-lint
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: pip install tox
+      # Formosan-AI 的 GPU image 很大，先刪掉 runner 內建但用不到的 SDK，
+      # 避免磁碟不夠。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h /
+      - run: docker network create nginx-bridge
+      - name: Clone Formosan-AI
+        run: git clone https://github.com/i3thuan5/Formosan-AI.git
+      - name: Start Formosan-AI
+        working-directory: Formosan-AI
+        run: |
+          {
+            echo ASR_VIRTUAL_HOST=localhost
+            echo ASR_KALDI_VIRTUAL_HOST=localhost
+            echo TTS_VIRTUAL_HOST=localhost
+            echo MT_VIRTUAL_HOST=localhost
+          } > .env
+          # runner 沒有 GPU，拿掉 GPU 設定
+          sed '/deploy/,+6d' -i deploy/docker-compose-production.yml
+          docker compose \
+            -f docker-compose.yml \
+            -f deploy/docker-compose-production.yml \
+            up -d --quiet-pull > /dev/null
+      - name: Prepare secrets
+        run: |
+          mkdir secrets
+          cp testdata/random-key.txt secrets/django_secret_key.txt
+          cp testdata/random-key.txt secrets/postgres_passwd.txt
+          cp testdata/sentry-fake-key.txt secrets/sentry_dsn.txt
+          echo "{}" > secrets/ga_credentials.json
+      - run: docker compose pull --quiet > /dev/null
+      - run: docker compose build --quiet > /dev/null
+      - run: sleep 6m
+      - run: tox -e checknginx
+      - name: Formosan-AI logs
+        if: failure()
+        working-directory: Formosan-AI
+        run: docker compose logs

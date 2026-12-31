@@ -4,7 +4,7 @@ extends: default
 rules:
   line-length:
     ignore:
-      - '.travis.yml'
+      - '.github/workflows/ci.yml'
       - 'deploy/deploy.yaml'
 
 ignore:

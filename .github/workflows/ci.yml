@@ -9,7 +9,6 @@ name: CI
   pull_request:
     branches:
       - main
-      - CD
 
 permissions:
   contents: read
